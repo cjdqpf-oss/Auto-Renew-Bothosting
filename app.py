@@ -273,15 +273,13 @@ def apply_timezone(sb, tz="Asia/Tokyo") -> None:
 
 
 # ---------- Google 广告/追踪像素弹窗 ----------
-# 关闭按钮在跨域广告 iframe 里 (interstitial_ad_frame), 顶层页面查不到, 必须切进 iframe 再点:
-#   div#dismiss-button.close-button-outer[role="button"][aria-label="Close ad"]
-#     > div#dismiss-button-element.close-button > div.continue-prompt-text "Close"
-# 点最内层的 Close 文字 (事件冒泡到 #dismiss-button); 外层是横贯顶部的容器, 点它的中心点不到文字
-AD_CLOSE_SELECTORS = ('.continue-prompt-text', '#dismiss-button-element', '#dismiss-button')
-AD_CLOSE_XPATHS = ('//*[normalize-space(text())="Close"]', '//*[normalize-space(text())="Done"]')
+# 真正的 vignette/插页广告特征:
+# 1. 覆盖视口中心 或 占据视口 ≥ 50% 面积
+# 2. 顶层页面出现 #dismiss-button / #dismiss-button-element / .continue-prompt-text
+# 普通横幅广告(728x90)和追踪像素(0x0, doubleclick.net, partnerpixels)不应触发此检测
 _RECT_JS = "var r = arguments[0].getBoundingClientRect(); return [r.left, r.top, r.width, r.height];"
 
-# 盖住视口中心 / 占视口一半以上的非 Turnstile iframe => 广告弹窗还在
+# 仅当满足"遮挡视口中心/大面积"且"页面有 Close 元素"时才判定为 vignette
 AD_VIGNETTE_IFRAME_JS = """
 var vw = window.innerWidth, vh = window.innerHeight;
 var ifr = document.querySelectorAll('iframe');
@@ -290,11 +288,11 @@ for (var i = 0; i < ifr.length; i++) {
     if (s.indexOf('challenges.cloudflare.com') >= 0) continue;
     var r = ifr[i].getBoundingClientRect();
     var coversCenter = r.left <= vw / 2 && r.right >= vw / 2 && r.top <= vh / 2 && r.bottom >= vh / 2;
-    if (coversCenter || (r.width >= vw / 2 && r.height >= vh / 2)) return true;
-    // 追踪像素 / 隐形广告 iframe (doubleclick, googlesyndication, partnerpixels 等)
-    if (s.indexOf('doubleclick.net') >= 0 || s.indexOf('googlesyndication.com') >= 0 ||
-        s.indexOf('partnerpixels') >= 0 || s.indexOf('googleadservices.com') >= 0) {
-        return true;
+    var largeEnough = r.width >= vw / 2 && r.height >= vh / 2;
+    if (coversCenter || largeEnough) {
+        // 再确认页面有 Close 元素
+        var hasClose = document.querySelector('#dismiss-button, #dismiss-button-element, .continue-prompt-text') !== null;
+        if (hasClose) return true;
     }
 }
 return false;
@@ -307,7 +305,7 @@ return document.querySelector('#dismiss-button, #dismiss-button-element, .contin
 
 
 def is_ad_vignette(sb) -> bool:
-    """页面上是否盖着广告/追踪像素弹窗 (含隐形 tracking iframe)"""
+    """页面上是否盖着真正的 vignette/插页广告 (有 Close 按钮、遮挡视口)"""
     for script in (AD_VIGNETTE_IFRAME_JS, AD_VIGNETTE_NODE_JS):
         try:
             if js(sb, script, False):
@@ -317,11 +315,15 @@ def is_ad_vignette(sb) -> bool:
     return False
 
 
+AD_CLOSE_SELECTORS = ('.continue-prompt-text', '#dismiss-button-element', '#dismiss-button')
+AD_CLOSE_XPATHS = ('//*[normalize-space(text())="Close"]', '//*[normalize-space(text())="Done"]')
+
+
 def _ad_close_el(sb, generic=False):
     """当前文档里的广告 Close 按钮: 优先最内层的文字节点。
     返回 (元素, 视口坐标 [x, y, w, h], 命中的选择器) 或 (None, None, None)"""
     groups = [("css selector", s) for s in AD_CLOSE_SELECTORS]
-    if generic:   # 其他样式的插页 (如 "Done" 按钮), 只认文字就是 Close/Done 的叶子节点
+    if generic:
         groups += [("xpath", x) for x in AD_CLOSE_XPATHS]
     seen = set()
     cands = []
@@ -350,7 +352,6 @@ def _click_ad_close(sb):
     """点一下广告的 Close (WebDriver 真实点击), 返回它在顶层视口里的坐标 [x, y]; 找不到返回 None。
     调用前后都在顶层文档里。"""
     pos = None
-    # 1) Close 直接在顶层页面里
     try:
         el, r, where = _ad_close_el(sb)
         if el is not None:
@@ -358,7 +359,6 @@ def _click_ad_close(sb):
             pos = [r[0] + r[2] / 2, r[1] + r[3] / 2, f"{where} (顶层页面)"]
     except Exception:
         pass
-    # 2) Close 在广告 iframe 里 (跨域, 只能切进去): 最多看两层嵌套
     if pos is None:
         try:
             pos = _find_ad_close(sb, 0)
@@ -379,8 +379,8 @@ def _find_ad_close(sb, depth):
         return None
     for f in frames:
         try:
-            fr = sb.driver.execute_script(_RECT_JS, f)   # iframe 在当前文档里的位置
-            if not fr or fr[2] < 50 or fr[3] < 30:       # 追踪像素可能很小, 也要进去看
+            fr = sb.driver.execute_script(_RECT_JS, f)
+            if not fr or (fr[2] < 200 and fr[3] < 100):  # vignette iframe 通常较大
                 continue
             sb.driver.switch_to.frame(f)
         except Exception:
@@ -446,10 +446,9 @@ def _wait_ad_gone(sb, secs=3.0) -> bool:
 
 
 def close_ad_vignette(sb, attempts=3) -> bool:
-    """盖着广告/追踪像素弹窗就点 Close 关掉; 没有弹窗直接返回 True。插页消失才算成功。"""
+    """盖着真正的 vignette 广告就点 Close 关掉; 没有就直接返回 True。"""
     if not is_ad_vignette(sb):
         return True
-    # 切 iframe 必须走 WebDriver: 先连上 chromedriver, 结束后恢复原状态
     was_connected = _uc_connect(sb)
     try:
         return _close_ad_vignette(sb, attempts)
@@ -477,32 +476,30 @@ def _close_ad_vignette(sb, attempts=3) -> bool:
         except Exception as e:
             print(f"⚠️ 点击广告 Close 出错: {type(e).__name__}: {str(e)[:80]}")
         if pos is not None:
-            print(f"🖱️ 已点击广告/追踪弹窗的 Close ({pos[0]:.0f}, {pos[1]:.0f}) {pos[2] if len(pos) > 2 else ''}")
+            print(f"🖱️ 已点击 vignette 广告 Close ({pos[0]:.0f}, {pos[1]:.0f}) {pos[2] if len(pos) > 2 else ''}")
             if _wait_ad_gone(sb, 3):
                 break
-            # 元素点击没关掉: 弹窗还在, 在 Close 文字处再点一次真实鼠标
             try:
                 _mouse_click(sb, pos[0], pos[1])
-                print(f"🖱️ 坐标点击广告/追踪弹窗的 Close ({pos[0]:.0f}, {pos[1]:.0f})")
+                print(f"🖱️ 坐标点击 vignette 广告 Close ({pos[0]:.0f}, {pos[1]:.0f})")
                 if _wait_ad_gone(sb, 3):
                     break
             except Exception as e:
                 print(f"⚠️ 鼠标点击失败: {e}")
         else:
-            print("ℹ️ 广告/追踪弹窗里暂未找到 Close 按钮")
+            print("ℹ️ vignette 广告里暂未找到 Close 按钮")
             if _wait_ad_gone(sb, 2):
                 break
         if i < attempts - 1:
-            print("⏳ 广告/追踪弹窗还没关掉 (Close 可能在进度条走完前无效), 重试...")
+            print("⏳ vignette 广告还没关掉, 重试...")
     if main is not None:
         _close_extra_tabs(sb, main)
     ok = not is_ad_vignette(sb)
-    print("✅ 广告/追踪弹窗已关闭" if ok else "❌ 广告/追踪弹窗未能关闭")
+    print("✅ vignette 广告已关闭" if ok else "❌ vignette 广告未能关闭")
     return ok
 
 
 def _close_extra_tabs(sb, main):
-    """误点到广告会开新标签页, 关掉多余的标签页并切回原页面"""
     try:
         handles = sb.driver.window_handles
     except Exception:
@@ -533,44 +530,27 @@ return out.join('\\n');
 
 
 def _diag_ad(sb):
-    """广告关不掉时打印现场: 页面上各个 iframe 的尺寸和来源"""
     for line in str(js(sb, _AD_DIAG_JS, "")).splitlines():
         print("   [ad-diag] " + line)
 
 
-def ensure_no_ad(sb, renew_selector=None) -> bool:
-    """点外部续期按钮后可能盖着 Google 广告/追踪像素弹窗: 检测到就点 Close 关掉, 没有就跳过。
-    关不掉时刷新页面并重新点击续期按钮 (传了 renew_selector 才做)。"""
-    for _ in range(3):
-        if not is_ad_vignette(sb):
-            return True
-        print("🖼️ 检测到广告/追踪弹窗, 尝试点击 Close 关闭...")
-        try:
-            sb.save_screenshot("ad_vignette.png")   # 留档: 广告长什么样
-        except Exception:
-            pass
-        if close_ad_vignette(sb):
-            return True
-        _diag_ad(sb)
-        if not renew_selector:
-            return False
-        print("🔄 刷新页面并重新点击续期按钮...")
-        try:
-            sb.refresh()
-            sb.wait_for_ready_state_complete()
-        except Exception:
-            pass
-        sb.sleep(3)
-        try:
-            sb.click(renew_selector)
-            sb.sleep(6)
-        except Exception as e:
-            print(f"⚠️ 重新点击续期按钮失败: {e}")
-    return not is_ad_vignette(sb)
+# 点外部续期按钮后如果真有 vignette 就关掉; 没有就直接返回
+# 不再刷新页面、不再重新点击续期按钮 (避免漏点 Continue)
+def ensure_no_ad(sb) -> bool:
+    if not is_ad_vignette(sb):
+        return True
+    print("🖼️ 检测到 vignette 广告, 尝试点击 Close 关闭...")
+    try:
+        sb.save_screenshot("ad_vignette.png")
+    except Exception:
+        pass
+    if close_ad_vignette(sb):
+        return True
+    _diag_ad(sb)
+    return False
 
 
 def wait_turnstile_present(sb, timeout=12, interval=1.0) -> bool:
-    """Turnstile 脚本异步渲染, 轮询等待组件出现。"""
     deadline = time.time() + timeout
     while time.time() < deadline:
         if js(sb, TURNSTILE_EXISTS_JS, False):
@@ -585,7 +565,6 @@ def turnstile_token(sb) -> str:
 
 
 def _activate_window():
-    """聚焦浏览器窗口, 保证合成点击落在页面里 (仅 X11 需要)。"""
     import shutil, subprocess
     if os.name == "nt" or not shutil.which("xdotool"):
         return
@@ -614,16 +593,15 @@ def _windows_mouse_click(x: int, y: int) -> bool:
         user32 = ctypes.windll.user32
         user32.SetCursorPos(int(x), int(y))
         time.sleep(0.08)
-        user32.mouse_event(0x0002, 0, 0, 0, 0)   # LEFTDOWN
+        user32.mouse_event(0x0002, 0, 0, 0, 0)
         time.sleep(0.03)
-        user32.mouse_event(0x0004, 0, 0, 0, 0)   # LEFTUP
+        user32.mouse_event(0x0004, 0, 0, 0, 0)
         return True
     except Exception:
         return False
 
 
 def _os_click(x: int, y: int) -> bool:
-    """OS 级真实鼠标点击, 对 Turnstile 最可靠; 返回是否真的发出点击。"""
     import shutil, subprocess
     if os.name == "nt":
         return _windows_mouse_click(x, y)
@@ -644,7 +622,6 @@ def _os_click(x: int, y: int) -> bool:
 
 
 def _click_turnstile(sb, locate_timeout=10, xpad=XPAD) -> bool:
-    """Tier 1: 视口坐标换算成屏幕坐标后 OS 级点击 (含 DPI 缩放校正)。"""
     coords = None
     errors = []
     deadline = time.time() + locate_timeout
@@ -664,10 +641,8 @@ def _click_turnstile(sb, locate_timeout=10, xpad=XPAD) -> bool:
                     " (window.devicePixelRatio || 1);", "")
         parts = str(wi).split("|")
         sx, sy = int(parts[0] or 0), int(parts[1] or 0)
-        bar = int(parts[2] or 800) - int(parts[3] or 768)   # 浏览器边框高度
+        bar = int(parts[2] or 800) - int(parts[3] or 768)
         dpr = float(parts[4] or 1) or 1.0
-        # screenX/Y 与 client 坐标同处 CSS 像素空间; 进程 DPI-unaware 时
-        # SetCursorPos 也按逻辑坐标处理, 直接用 CSS 坐标相加即可。
         ax = int(coords["cx"]) + sx
         ay = int(coords["cy"]) + sy + bar
         print(f"🖱️ 底层点击 Turnstile ({ax}, {ay}) [dpr={dpr}]")
@@ -680,13 +655,6 @@ def _click_turnstile(sb, locate_timeout=10, xpad=XPAD) -> bool:
 
 
 def click_turnstile(sb, tier=0, locate_timeout=10, xpad=XPAD) -> bool:
-    """单次点击尝试, 按 tier 轮换方式 (每轮只点一次, 不连点, 避免打断验证):
-    0: driver.uc_gui_click_captcha() —— SeleniumBase 官方 UC 方案 (pyautogui 真实点击)
-    1: sb.cdp.solve_captcha()        —— CDP 可信点击
-    2: OS 级坐标点击 (Windows ctypes / Linux xdotool, 含 dpr 校正)
-    3: sb.cdp.click_captcha()        —— 兜底
-    返回是否真的发出了点击 (token 是否出现由外层轮询判断)。
-    """
     drv = getattr(sb, "driver", None)
     cdp = getattr(sb, "cdp", None)
 
@@ -737,7 +705,7 @@ def solve_turnstile(sb, timeout=120, tag="Turnstile", first_wait=FIRST_WAIT,
     aggressive_after_click=True 时(用于续期弹窗):
     - 点击后立即高频轮询 token (每 1 秒), 不等 click_retry
     - 同步检测弹窗是否关闭 / 页面是否跳转
-    - 若 Turnstile 组件消失但 token 未获取, 视为异常并尝试重新定位
+    - 若 Turnstile 组件曾渲染后消失且 token 未获取, 立即重新定位并点击
     """
     if turnstile_token(sb):
         return True
@@ -773,7 +741,7 @@ def solve_turnstile(sb, timeout=120, tag="Turnstile", first_wait=FIRST_WAIT,
             clicks += 1
             apply_timezone(sb)
             if is_ad_vignette(sb):
-                print(f"🖼️ {tag}: 检测到广告/追踪像素, 尝试关闭...")
+                print(f"🖼️ {tag}: 检测到 vignette 广告, 尝试关闭...")
                 ensure_no_ad(sb)
             
             print(f"🔎 第 {clicks} 轮状态: present={present} iframe={st.get('iframe')} "
@@ -795,18 +763,16 @@ def solve_turnstile(sb, timeout=120, tag="Turnstile", first_wait=FIRST_WAIT,
                     sb.save_screenshot("turnstile_after.png")
                 except Exception:
                     pass
-                # aggressive 模式: 点击后不等 click_retry, 立即进入高频轮询
                 if aggressive_after_click:
-                    next_click = time.time() + 2  # 2 秒后允许再次点击(如果还没通过)
+                    next_click = time.time() + 2  # 2 秒后允许再次点击
                 else:
                     next_click = time.time() + click_retry + random.uniform(0, click_jitter)
             else:
                 if was_present and aggressive_after_click:
-                    # 组件曾出现过但现在消失了, 且未获取 token => 异常, 尝试重新定位
-                    print(f"⚠️ {tag}: 组件曾渲染后消失, token 未获取, 尝试重新定位...")
+                    # 组件曾出现过但现在消失了, 且未获取 token => 异常, 立即重新定位
+                    print(f"⚠️ {tag}: 组件曾渲染后消失, token 未获取, 立即重新定位...")
                     was_present = False
-                    # 立即重试定位, 不等待
-                    next_click = time.time() + 1
+                    next_click = time.time() + 1  # 立即重试
                 else:
                     print(f"⏳ {tag}组件尚未渲染, 不点击, 等待 token...")
         time.sleep(1 if aggressive_after_click else 2)
@@ -818,7 +784,8 @@ def solve_turnstile(sb, timeout=120, tag="Turnstile", first_wait=FIRST_WAIT,
 def handle_turnstile(sb, timeout=120, tag="Turnstile", aggressive=False) -> bool:
     print("🛡️ 处理 Turnstile 验证...")
     return solve_turnstile(sb, timeout=timeout, tag=tag, first_wait=FIRST_WAIT, aggressive_after_click=aggressive)
-# 获取当前出口ip
+
+
 def get_current_ip(proxy_server: str = "") -> str:
     proxies = None
     if proxy_server:
@@ -827,7 +794,7 @@ def get_current_ip(proxy_server: str = "") -> str:
     response.raise_for_status()
     return response.text.strip()
 
-# 时间格式化
+
 def format_countdown(countdown_str: str) -> str:
     try:
         h, m, _ = countdown_str.split(':')
@@ -840,22 +807,21 @@ def format_countdown(countdown_str: str) -> str:
     except:
         return countdown_str
 
-# 归一化日期为 YYYY/MM/DD
+
 def normalize_date(date_str: str) -> str:
     parts = date_str.split('/')
     if len(parts) == 3:
-        if len(parts[2]) == 4:   # MM/DD/YYYY
+        if len(parts[2]) == 4:
             return f"{parts[2]}/{int(parts[0]):02d}/{int(parts[1]):02d}"
-        if len(parts[0]) == 4:   # YYYY/MM/DD
+        if len(parts[0]) == 4:
             return f"{parts[0]}/{int(parts[1]):02d}/{int(parts[2]):02d}"
-    # 中文格式：2027年1月5日 / 2027年1月05日 / 2027/1/5 / 2027/01/05
     parts = date_str.replace('年', '/').replace('月', '/').replace('日', '').split('/')
     if len(parts) == 3:
-        if len(parts[0]) == 4:   # YYYY/M/D
+        if len(parts[0]) == 4:
             return f"{parts[0]}/{int(parts[1]):02d}/{int(parts[2]):02d}"
     return date_str
 
-# 中英文双语：Expires / 到期 / 过期
+
 DATE_RE = r"(\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2}|\d{4}年\d{1,2}月\d{1,2}日)"
 
 def extract_expiry_date(page_source: str) -> str:
@@ -883,7 +849,6 @@ def get_expiry_from_dom(sb) -> str:
     return None
 
 
-# 打印页面里与续期相关的中文文本（失败时自动诊断，不用 F12）
 def print_renew_lines(text: str, label: str):
     if not text:
         return
@@ -897,7 +862,7 @@ def print_renew_lines(text: str, label: str):
         print(f"📋 {label}：未检测到关键字行（全文 {len(text)} 字符）")
 
 
-SCRIPT_VERSION = "2026-12-31-retry-v3"
+SCRIPT_VERSION = "2026-12-31-retry-v4"
 
 
 def run_once(sb_kwargs, is_proxy, proxy_server):
@@ -1008,14 +973,15 @@ def run_once(sb_kwargs, is_proxy, proxy_server):
             try:
                 sb.sleep(2)
                 sb.click(outer_renew_selector)
-                sb.sleep(6)
+                sb.sleep(3)
             except Exception as e:
                 print(f"❌ 点击外部按钮失败: {e}")
                 return "error"
 
-            ensure_no_ad(sb, outer_renew_selector)
+            # 只处理真正的 vignette 广告, 不再刷新重试
+            ensure_no_ad(sb)
 
-            # 点击 "Continue with the free plan" / "继续使用免费套餐" - 大幅扩展选择器
+            # 点击 "Continue with the free plan" / "继续使用免费套餐" - 立即高频轮询, 不等 Turnstile
             continue_selectors = [
                 'button:contains("继续使用免费套餐")',
                 'button:contains("Continue with the free plan")',
@@ -1031,17 +997,17 @@ def run_once(sb_kwargs, is_proxy, proxy_server):
                 'xpath://button[contains(normalize-space(.), "Continue with the free plan")]',
                 'xpath://a[contains(normalize-space(.), "Continue with the free plan")]',
                 'xpath://div[@role="button"][contains(normalize-space(.), "Continue with the free plan")]',
-                # shadow DOM 穿透尝试
                 'xpath://*[contains(normalize-space(.), "继续使用免费套餐") or contains(normalize-space(.), "Continue with the free plan")]',
             ]
             continue_clicked = False
-            for attempt in range(20):
+            # 立即开始轮询, 最多 20 秒
+            for _ in range(40):
                 for sel in continue_selectors:
                     try:
                         if sb.is_element_visible(sel):
                             sb.click(sel)
                             print(f"🖱️ 已点击 'Continue with the free plan' 按钮 (选择器: {sel[:50]})，等待续期弹窗...")
-                            sb.sleep(6)
+                            sb.sleep(4)
                             continue_clicked = True
                             break
                     except Exception:
@@ -1052,11 +1018,11 @@ def run_once(sb_kwargs, is_proxy, proxy_server):
                 if js(sb, TURNSTILE_EXISTS_JS, False):
                     print("ℹ️ 检测到 Turnstile 已出现, 跳过 Continue 按钮查找")
                     break
-                # 广告检测
+                # 只处理真正的 vignette 广告
                 if is_ad_vignette(sb):
-                    print("🖼️ 检测到广告/追踪像素, 尝试关闭...")
+                    print("🖼️ 检测到 vignette 广告, 尝试关闭...")
                     ensure_no_ad(sb)
-                sb.sleep(1)
+                sb.sleep(0.5)
             
             if not continue_clicked:
                 print("⚠️ 未找到/点击到 'Continue with the free plan' 按钮, 继续流程...")
