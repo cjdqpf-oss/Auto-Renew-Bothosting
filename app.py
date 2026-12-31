@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import os, re, sys, time, random, shutil, requests, subprocess,ctypes
+import os, re, sys, time, random, shutil, requests, subprocess, ctypes
 from seleniumbase import SB
 
 # Windows 控制台默认 cp1252/GBK, 输出中文/emoji 会 UnicodeEncodeError; 强制 UTF-8
@@ -803,27 +803,29 @@ def normalize_date(date_str: str) -> str:
             return f"{parts[2]}/{int(parts[0]):02d}/{int(parts[1]):02d}"
         if len(parts[0]) == 4:   # YYYY/MM/DD
             return f"{parts[0]}/{int(parts[1]):02d}/{int(parts[2]):02d}"
+    # 中文格式：2027年1月5日 / 2027年1月05日 / 2027/1/5 / 2027/01/05
+    parts = date_str.replace('年', '/').replace('月', '/').replace('日', '').split('/')
+    if len(parts) == 3:
+        if len(parts[0]) == 4:   # YYYY/M/D
+            return f"{parts[0]}/{int(parts[1]):02d}/{int(parts[2]):02d}"
     return date_str
 
-DATE_RE = r"(\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}/\d{4})"
+# 中英文双语：Expires / 到期 / 过期
+DATE_RE = r"(\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2}|\d{4}年\d{1,2}月\d{1,2}日)"
 
-# 获取过期日期
-DATE_RE = r"(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2})"
 def extract_expiry_date(page_source: str) -> str:
     patterns = [
-        r"[Ee]xpires\s*[:\-]?\s*" + DATE_RE,   # 优先匹配包含 "Expires" 的
-        DATE_RE,                                # 兜底匹配
+        r"[Ee]xpires\s*[:\-]?\s*" + DATE_RE,
+        r"到期\s*[:\-]?\s*" + DATE_RE,
+        r"过期\s*[:\-]?\s*" + DATE_RE,
+        DATE_RE,
     ]
-    
     for pattern in patterns:
         match = re.search(pattern, page_source)
         if match:
-            # match.group(1) 现在能准确拿到完整的日期字符串
             return normalize_date(match.group(1))
-            
     return None
 
-# 优先从 DOM 的 st-meta 元素提取到期日期 (不依赖页面语言)
 def get_expiry_from_dom(sb) -> str:
     for selector in ['span.st-meta', '.st-meta', '[class*="st-meta"]']:
         try:
@@ -835,50 +837,34 @@ def get_expiry_from_dom(sb) -> str:
             pass
     return None
 
-SCRIPT_VERSION = "2026-12-26-ad-close-v3"
 
-
-# 主流程
-def main():
-    print("#" * 25)
-    print("   Bot-hosting 自动续期")
-    print(f"   version: {SCRIPT_VERSION}")
-    print("#" * 25)
-
-    IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
-    PROXY_SERVER = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:1080"
-    HEADLESS = os.environ.get("HEADLESS", "false").lower() == "true" 
-
-    sb_kwargs = {"uc": True, "headless": HEADLESS, "locale_code": "en-US"}
-    chrome_args = []
-
-    if IS_PROXY:
-        print(f"🔗 挂载代理: {PROXY_SERVER}")
-        sb_kwargs["proxy"] = PROXY_SERVER
-        # 代理场景下禁止 WebRTC 走直连 UDP, 避免真实 IP 泄露与出口 IP 不一致
-        chrome_args.append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
+# 打印页面里与续期相关的中文文本（失败时自动诊断，不用 F12）
+def print_renew_lines(text: str, label: str):
+    if not text:
+        return
+    keywords = ("续期", "到期", "免费套餐", "冷却", "可续期", "倒计时", "Renew", "cooldown", "expir", "free plan")
+    lines = [ln.strip() for ln in text.splitlines() if any(k in ln for k in keywords)]
+    if lines:
+        print(f"📋 {label}（含关键字的行，前 12 行）：")
+        for ln in lines[:12]:
+            print("   " + ln[:160])
     else:
-        print("🍭 未使用代理，直连访问")
+        print(f"📋 {label}：未检测到关键字行（全文 {len(text)} 字符）")
 
-    if os.name != "nt":
-        # Linux/Xvfb 无 GPU: 默认 WebGL 为 none, 是 Turnstile 判定机器人的强信号。
-        # 用 SwiftShader 软件渲染提供 WebGL (Chrome 132+ 还需 --enable-unsafe-swiftshader)。
-        sb_kwargs["swiftshader"] = True
-        chrome_args.append("--enable-unsafe-swiftshader")
 
-    if chrome_args:
-        sb_kwargs["chromium_arg"] = chrome_args
+SCRIPT_VERSION = "2026-12-29-retry-v2"
 
+
+def run_once(sb_kwargs, is_proxy, proxy_server):
     with SB(**sb_kwargs) as sb:
         try:
-            ip = get_current_ip(PROXY_SERVER if IS_PROXY else "")
+            ip = get_current_ip(proxy_server if is_proxy else "")
             print(f"📍 当前出口IP: {ip}")
         except Exception as e:
             print(f"⚠️ 获取出口 IP 失败: {e}")
 
         login_ok = False
 
-        # 账号密码登录（密码不过期，唯一登录方式；整段兜异常，失败只标记 login_ok=False 走统一失败通知）
         if EMAIL and PASSWORD:
             print("🚀 启动浏览器...")
             try:
@@ -887,8 +873,8 @@ def main():
                 sb.wait_for_ready_state_complete()
                 apply_timezone(sb)
                 sb.sleep(5)
-                sb.click('button[type="submit"]') # 点击 Continue with email 按钮
-                sb.sleep(15)  # 等待页面加载
+                sb.click('button[type="submit"]')
+                sb.sleep(15)
                 print(f"📧 填写邮箱...")
                 sb.input('input[type="email"]', EMAIL)
                 sb.sleep(3)
@@ -897,7 +883,7 @@ def main():
                 sb.sleep(6)
 
                 if wait_turnstile_present(sb):
-                    if not handle_turnstile(sb):
+                    if not handle_turnstile(sb, tag="登录页验证"):
                         print("❌ 登录界面的 Turnstile 验证失败, 打印现场诊断:")
                         try:
                             diag_turnstile_dom(sb)
@@ -911,9 +897,9 @@ def main():
                 else:
                     print("ℹ️ 未检测到 Turnstile")
                 sb.sleep(1)
-                sb.click('button[type="submit"]') # 点击登录按钮
+                sb.click('button[type="submit"]')
                 print("🖱️ 提交登录按钮")
-                sb.sleep(6)  # 等待页面加载
+                sb.sleep(6)
                 sb.wait_for_ready_state_complete()
                 sb.open(f"{BASE_URL}/dash/billings")
                 sb.wait_for_ready_state_complete()
@@ -929,13 +915,12 @@ def main():
                 else:
                     print(f"❌ Password 登录后仍未到达账单页，当前URL: {current_url}")
             except Exception as e:
-                    print(f"❌ Password 登录过程异常: {type(e).__name__}: {str(e)[:150]}")
+                print(f"❌ Password 登录过程异常: {type(e).__name__}: {str(e)[:150]}")
 
         if not login_ok:
-            send_telegram_message(format_notification("❌ 登录失败", error="Password 登录失败"))
-            return
+            print("❌ 登录失败 (本次尝试)")
+            return "login_failed"
 
-        # 提取当前到期日期
         sb.sleep(3)
         try:
             page_source = sb.get_page_text() + "\n" + sb.get_page_source()
@@ -947,10 +932,11 @@ def main():
         else:
             print("⚠️ 未能提取当前到期日期")
 
-        # 寻找外部续期按钮
         outer_renew_selector = None
         countdown_text = None
         possible_selectors = [
+            'type:button("续期免费套餐")',
+            'button:contains("续期免费套餐")',
             'type:button("Renew free plan")',
             'button:contains("Renew free plan")',
             '[class*="btn btn-primary btn-sm"]',
@@ -960,20 +946,18 @@ def main():
             try:
                 if sb.is_element_visible(selector):
                     button_text = sb.get_text(selector)
-                    # "Renew in HH:MM:SS" / "Renewal cooldown HH:MM:SS" 都表示冷却中, 时间为距可续期的剩余时长
-                    match = re.search(r"(?:Renew in|Renewal cooldown)\s+(\d{1,2}:\d{2}:\d{2})", button_text, re.I)
+                    match = re.search(r"(?:Renew in|Renewal cooldown|后可续期)\s+(\d{1,2}:\d{2}:\d{2})", button_text, re.I)
                     if match:
                         countdown_text = match.group(1)
                         print(f"⏳ 续期冷却中, 未到续期时间: '{button_text}'")
                         break
-                    elif "Renew" in button_text:
+                    elif "续期" in button_text or "Renew" in button_text:
                         outer_renew_selector = selector
                         print(f"✅ 续期按钮可用: '{button_text}'")
                         break
             except Exception as e:
                 pass
 
-        # 点击外部续期按钮等待弹窗
         if outer_renew_selector:
             print("🔄 点击外部续期按钮，等待验证窗口...")
             try:
@@ -982,17 +966,15 @@ def main():
                 sb.sleep(6)
             except Exception as e:
                 print(f"❌ 点击外部按钮失败: {e}")
-                send_telegram_message(format_notification("❌ 续期失败", error="点击外部续期按钮出错"))
-                return
+                return "error"
 
-            # 点击后偶尔盖着 Google 广告弹窗: 检测到就点它的 Close 关闭, 没有就跳过
             ensure_no_ad(sb, outer_renew_selector)
 
-            # 有时会先弹出 "Ads keep the free plan free" 提示框, 需先点
-            # "Continue with the free plan" 才能进入续期弹窗 (有时不弹, 直接进弹窗)
             continue_selectors = [
+                'button:contains("继续使用免费套餐")',
                 'button:contains("Continue with the free plan")',
                 'div[role="dialog"] button.btn-ghost:contains("Continue with the free plan")',
+                'xpath://button[contains(normalize-space(.), "继续使用免费套餐")]',
                 'xpath://button[contains(normalize-space(.), "Continue with the free plan")]',
             ]
             for _ in range(15):
@@ -1013,18 +995,21 @@ def main():
                     break
                 sb.sleep(1)
 
-            # 点 "Continue with the free plan" 后也可能再弹广告, 处理 Turnstile 前再确认一次
             ensure_no_ad(sb)
 
-            # 处理弹窗中的 Turnstile —— 与登录界面同一套 solve_turnstile 逻辑
-            turnstile_passed = True  # 未检测到 Turnstile 时视为无需验证
+            turnstile_passed = True
             if wait_turnstile_present(sb, timeout=30):
-                turnstile_passed = handle_turnstile(sb, timeout=120)
+                turnstile_passed = handle_turnstile(sb, timeout=120, tag="续期弹窗验证")
             else:
                 print("ℹ️ 弹窗内未检测到 Turnstile (30s), 可能无需验证")
 
             if not turnstile_passed:
                 print("❌ Turnstile 验证最终未通过, 打印现场诊断:")
+                try:
+                    _dlg = js(sb, '(function(){var d=document.querySelector("[role=dialog]"); return d ? d.innerText : "";})()', "")
+                    print_renew_lines(_dlg, "续期弹窗内容")
+                except Exception:
+                    pass
                 try:
                     diag_turnstile_dom(sb)
                 except Exception:
@@ -1034,22 +1019,28 @@ def main():
                     print("📸 已保存失败截图: turnstile_failed.png")
                 except Exception:
                     pass
-                print("❌ Turnstile 验证最终未通过，脚本退出")
-                send_telegram_message(format_notification("❌ 续期失败", error="Turnstile 验证未通过"))
-                return
+                print("❌ Turnstile 验证最终未通过，本次尝试结束")
+                return "turnstile_failed"
 
-            # 点击续期按钮
             print("⏳ 等待续期按钮可用并点击...")
-            time.sleep(5) 
+            time.sleep(5)
 
             modal_button_clicked = False
-            try:
-                selector = 'div[role="dialog"] button.btn-primary' 
-                sb.click(selector, timeout=8)
-                modal_button_clicked = True
-                print("✅ 已点击续期按钮")
-            except Exception as e:
-                print(f"续期按钮点击失败: {e}")
+            confirm_selectors = [
+                'div[role="dialog"] button.btn-primary',
+                'xpath://div[@role="dialog"]//button[contains(normalize-space(.), "续期 4 天")]',
+                'xpath://div[@role="dialog"]//button[contains(normalize-space(.), "Renew for 4 days")]',
+            ]
+            for selector in confirm_selectors:
+                try:
+                    sb.click(selector, timeout=6)
+                    modal_button_clicked = True
+                    print("✅ 已点击续期确认按钮")
+                    break
+                except Exception:
+                    continue
+            if not modal_button_clicked:
+                print("❌ 未能点击续期确认按钮")
 
             sb.sleep(5)
             sb.refresh()
@@ -1057,13 +1048,12 @@ def main():
             sb.wait_for_ready_state_complete()
             sb.sleep(3)
 
-            # 提取新的到期日期和倒计时
             try:
                 new_page_text = sb.get_page_text() + "\n" + sb.get_page_source()
             except Exception:
                 new_page_text = sb.get_page_source()
             new_expiry = get_expiry_from_dom(sb) or extract_expiry_date(new_page_text)
-            new_match = re.search(r"(?:Renewal cooldown|Renew in)\s+(\d{1,2}:\d{2}:\d{2})", new_page_text)
+            new_match = re.search(r"(?:Renewal cooldown|Renew in|后可续期)\s+(\d{1,2}:\d{2}:\d{2})", new_page_text)
             if new_match:
                 new_countdown = new_match.group(1)
                 print(f"✅ 续期成功！新的倒计时: {new_countdown}")
@@ -1076,6 +1066,7 @@ def main():
                         expiry_date=new_expiry or "（未获取到）"
                     )
                 )
+                return "renewed"
             else:
                 if new_expiry and new_expiry != current_expiry:
                     print(f"✅ 续期成功，到期日期已更新为: {new_expiry}")
@@ -1086,6 +1077,7 @@ def main():
                             expiry_date=new_expiry
                         )
                     )
+                    return "renewed"
                 else:
                     print("⚠️ 续期结果未知，到期日期未变化，请手动检查")
                     send_telegram_message(
@@ -1095,6 +1087,7 @@ def main():
                             expiry_date=current_expiry or "（未获取到）"
                         )
                     )
+                    return "unknown_result"
 
         else:
             if countdown_text:
@@ -1107,6 +1100,7 @@ def main():
                         expiry_date=current_expiry or "（未获取到）"
                     )
                 )
+                return "cooldown"
             else:
                 print("ℹ️ 未找到续期按钮或倒计时，状态未知")
                 send_telegram_message(
@@ -1116,8 +1110,56 @@ def main():
                         expiry_date=current_expiry or "（未获取到）"
                     )
                 )
+                return "unknown"
 
-        print("🏁 脚本执行完毕")
+
+def main():
+    print("#" * 25)
+    print("   Bot-hosting 自动续期")
+    print(f"   version: {SCRIPT_VERSION}")
+    print("#" * 25)
+
+    IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
+    PROXY_SERVER = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:1080"
+    HEADLESS = os.environ.get("HEADLESS", "false").lower() == "true" 
+
+    sb_kwargs = {"uc": True, "headless": HEADLESS, "locale_code": "en-US"}
+    chrome_args = []
+
+    if IS_PROXY:
+        print(f"🔗 挂载代理: {PROXY_SERVER}")
+        sb_kwargs["proxy"] = PROXY_SERVER
+        chrome_args.append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
+    else:
+        print("🍭 未使用代理，直连访问")
+
+    if os.name != "nt":
+        sb_kwargs["swiftshader"] = True
+        chrome_args.append("--enable-unsafe-swiftshader")
+
+    if chrome_args:
+        sb_kwargs["chromium_arg"] = chrome_args
+
+    MAX_ATTEMPTS = 3
+    final_status = "error"
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        print(f"\n🧭 ===== 第 {attempt}/{MAX_ATTEMPTS} 次尝试 (每次使用全新浏览器会话) =====")
+        try:
+            status = run_once(sb_kwargs, IS_PROXY, PROXY_SERVER)
+        except Exception as e:
+            print(f"❌ 本次尝试异常: {type(e).__name__}: {str(e)[:200]}")
+            status = "error"
+        final_status = status
+        print(f"🏁 第 {attempt} 次尝试结束, 状态: {status}")
+        if status in ("renewed", "cooldown"):
+            break
+        if attempt < MAX_ATTEMPTS:
+            wait_s = 30 * attempt
+            print(f"🔁 {wait_s} 秒后重开浏览器再试 (Turnstile 失败常与单次会话有关, 重开会话常可恢复)...")
+            time.sleep(wait_s)
+    if final_status not in ("renewed", "cooldown"):
+        send_telegram_message(format_notification("❌ 续期失败", error=f"连续 {MAX_ATTEMPTS} 次尝试未成功 ({final_status})"))
+
 
 if __name__ == "__main__":
     main()
