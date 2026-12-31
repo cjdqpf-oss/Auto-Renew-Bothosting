@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import os, re, sys, time, random, requests, subprocess,ctypes
+import os, re, sys, time, random, requests, subprocess, ctypes
 from seleniumbase import SB
 
 # 环境变量配置(可以直接私库在双引号里填写)
@@ -308,22 +308,28 @@ def normalize_date(date_str: str) -> str:
             return f"{parts[2]}/{int(parts[0]):02d}/{int(parts[1]):02d}"
         if len(parts[0]) == 4:   # YYYY/MM/DD
             return f"{parts[0]}/{int(parts[1]):02d}/{int(parts[2]):02d}"
+    # 中文格式：2027年1月5日 / 2027年1月05日 / 2027/1/5 / 2027/01/05
+    parts = date_str.replace('年', '/').replace('月', '/').replace('日', '').split('/')
+    if len(parts) == 3:
+        if len(parts[0]) == 4:   # YYYY/M/D
+            return f"{parts[0]}/{int(parts[1]):02d}/{int(parts[2]):02d}"
     return date_str
 
-DATE_RE = r"(\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}/\d{4})"
+# 中英文双语：Expires / 到期 / 过期
+DATE_RE = r"(\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2}|\d{4}年\d{1,2}月\d{1,2}日)"
 
 # 获取过期日期
-DATE_RE = r"(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2})"
 def extract_expiry_date(page_source: str) -> str:
     patterns = [
         r"[Ee]xpires\s*[:\-]?\s*" + DATE_RE,   # 优先匹配包含 "Expires" 的
+        r"到期\s*[:\-]?\s*" + DATE_RE,          # 中文：到期
+        r"过期\s*[:\-]?\s*" + DATE_RE,          # 中文：过期
         DATE_RE,                                # 兜底匹配
     ]
     
     for pattern in patterns:
         match = re.search(pattern, page_source)
         if match:
-            # match.group(1) 现在能准确拿到完整的日期字符串
             return normalize_date(match.group(1))
             
     return None
@@ -392,7 +398,6 @@ def main():
                             sb.sleep(4)
                         except Exception as e:
                             print(f"⚠️ 兜底点击失败: {e}")
-                        # sb.save_screenshot("turnstile_failed.png")
                 else:
                     print("ℹ️ 未检测到 Turnstile")
                 sb.sleep(1)
@@ -431,26 +436,29 @@ def main():
         else:
             print("⚠️ 未能提取当前到期日期")
 
-        # 寻找外部续期按钮
+        # 寻找外部续期按钮 —— 增加中文选择器
         outer_renew_selector = None
         countdown_text = None
         possible_selectors = [
-            'type:button("Renew free plan")',
-            'button:contains("Renew free plan")',
-            '[class*="btn btn-primary btn-sm"]',
+            'type:button("续期免费套餐")',           # 中文
+            'button:contains("续期免费套餐")',        # 中文
+            'type:button("Renew free plan")',        # 英文
+            'button:contains("Renew free plan")',    # 英文
+            '[class*="btn btn-primary btn-sm"]',     # 兜底 class
         ]
 
         for selector in possible_selectors:
             try:
                 if sb.is_element_visible(selector):
                     button_text = sb.get_text(selector)
-                    # "Renew in HH:MM:SS" / "Renewal cooldown HH:MM:SS" 都表示冷却中, 时间为距可续期的剩余时长
-                    match = re.search(r"(?:Renew in|Renewal cooldown)\s+(\d{1,2}:\d{2}:\d{2})", button_text, re.I)
+                    # 英文冷却："Renew in HH:MM:SS" / "Renewal cooldown HH:MM:SS"
+                    # 中文冷却："HH:MM:SS 后可续期"
+                    match = re.search(r"(?:Renew in|Renewal cooldown|后可续期)\s+(\d{1,2}:\d{2}:\d{2})", button_text, re.I)
                     if match:
                         countdown_text = match.group(1)
                         print(f"⏳ 续期冷却中, 未到续期时间: '{button_text}'")
                         break
-                    elif "Renew" in button_text:
+                    elif "续期" in button_text or "Renew" in button_text:
                         outer_renew_selector = selector
                         print(f"✅ 续期按钮可用: '{button_text}'")
                         break
@@ -481,7 +489,6 @@ def main():
                         turnstile_passed = bool(turnstile_token(sb))
                     except Exception as e:
                         print(f"⚠️ 兜底点击失败: {e}")
-                    # sb.save_screenshot("turnstile_failed.png")
             else:
                 print("ℹ️ 未检测到 Turnstile")
 
@@ -490,18 +497,28 @@ def main():
                 send_telegram_message(format_notification("❌ 续期失败", error="Turnstile 验证未通过"))
                 return
 
-            # 点击续期按钮
+            # 点击续期确认按钮 —— 增加中文选择器
             print("⏳ 等待续期按钮可用并点击...")
             time.sleep(5) 
 
             modal_button_clicked = False
-            try:
-                selector = 'div[role="dialog"] button.btn-primary' 
-                sb.click(selector, timeout=8)
-                modal_button_clicked = True
-                print("✅ 已点击续期按钮")
-            except Exception as e:
-                print(f"续期按钮点击失败: {e}")
+            confirm_selectors = [
+                'div[role="dialog"] button.btn-primary',  # 原作者的 class 选择器
+                'xpath://div[@role="dialog"]//button[contains(normalize-space(.), "续期 4 天")]',  # 中文
+                'xpath://div[@role="dialog"]//button[contains(normalize-space(.), "Renew for 4 days")]',  # 英文
+                'xpath://div[@role="dialog"]//a[contains(normalize-space(.), "续期 4 天")]',
+                'xpath://div[@role="dialog"]//a[contains(normalize-space(.), "Renew for 4 days")]',
+            ]
+            for selector in confirm_selectors:
+                try:
+                    sb.click(selector, timeout=8)
+                    modal_button_clicked = True
+                    print("✅ 已点击续期确认按钮")
+                    break
+                except Exception:
+                    continue
+            if not modal_button_clicked:
+                print("❌ 未能点击续期确认按钮")
 
             sb.sleep(5)
             sb.refresh()
@@ -515,7 +532,7 @@ def main():
             except Exception:
                 new_page_text = sb.get_page_source()
             new_expiry = get_expiry_from_dom(sb) or extract_expiry_date(new_page_text)
-            new_match = re.search(r"(?:Renewal cooldown|Renew in)\s+(\d{1,2}:\d{2}:\d{2})", new_page_text)
+            new_match = re.search(r"(?:Renewal cooldown|Renew in|后可续期)\s+(\d{1,2}:\d{2}:\d{2})", new_page_text)
             if new_match:
                 new_countdown = new_match.group(1)
                 print(f"✅ 续期成功！新的倒计时: {new_countdown}")
